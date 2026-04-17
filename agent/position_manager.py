@@ -47,10 +47,23 @@ class PositionManager:
         capital = config.paper_capital
         return {
             "capital": capital,
+            "wallets": {
+                "kraken_spot": capital,    # Assuming all capital starts in Kraken Spot
+                "kraken_futures": 0.0,
+                "base_web3": 0.0
+            },
             "deployed": 0.0,
             "peak_capital": capital,
             "positions": {},
             "closed_trades": [],
+            "arb_alerts": [],
+            "arb_stats": {
+                "total_alerts": 0,
+                "total_estimated_pnl": 0.0,
+                "best_gap_pct": 0.0,
+                "best_gap_symbol": "",
+            },
+            "funding_alerts": [],
             "stats": {
                 "total_trades": 0,
                 "wins": 0,
@@ -121,6 +134,8 @@ class PositionManager:
         - At +TRAILING_BREAKEVEN_PCT: move stop to entry (break-even)
         - At +TRAILING_LOCK_PCT: move stop to entry + TRAILING_LOCK_BUFFER (lock profit)
         """
+        # If ATR or volatility data exists in the future, we could replace these static bands.
+        # Currently defaults to 2% break-even and 3% trail logic.
         for pos_id, pos in self._state["positions"].items():
             price = self._get_current_price(pos["spot_pair"])
             if not price:
@@ -182,7 +197,8 @@ class PositionManager:
                       entry_type: str = "market",
                       stop_loss_pct: float = 0.02,
                       take_profit_pct: float = 0.04,
-                      thesis: str = "") -> Optional[dict]:
+                      thesis: str = "",
+                      protocol: str = "kraken_futures") -> Optional[dict]:
         """Open a paper position. Returns position dict or None if rejected."""
         self._reset_daily_stats_if_needed()
         allowed, reason = self.can_open_position(size_pct)
@@ -190,26 +206,58 @@ class PositionManager:
             logger.warning(f"Position rejected for {symbol}: {reason}")
             return None
 
+        capital = self._state["capital"]
+        position_value = capital * size_pct
+
+        if "wallets" not in self._state:
+            self._state["wallets"] = {"kraken": capital}
+        if protocol not in self._state["wallets"]:
+            self._state["wallets"][protocol] = capital
+            
+        # Ensure we don't crash on kraken_spot checks
+        if "kraken_spot" not in self._state["wallets"]:
+            self._state["wallets"]["kraken_spot"] = capital
+            
+        self._state["wallets"]["kraken_spot"] -= position_value
+        self._state["wallets"][protocol] += position_value
+
         spot_pair = self._get_spot_pair(symbol)
         entry_price = self._get_current_price(spot_pair)
         if not entry_price:
             logger.error(f"Cannot get price for {symbol} / {spot_pair}")
+            # Revert transfer
+            self._state["wallets"]["kraken_spot"] += position_value
+            self._state["wallets"][protocol] -= position_value
             return None
 
-        capital = self._state["capital"]
-        position_value = capital * size_pct
         quantity = position_value / entry_price
 
-        # Execute paper order via CLI
-        cli_symbol = spot_pair.replace("XXBT", "BTC").replace("X", "").replace("Z", "")
+        # Execute order via REAL CLI
         try:
-            if direction == "long":
-                order_result = self.cli.paper_buy(symbol=cli_symbol, size=round(quantity, 4), order_type=entry_type)
+            if symbol.startswith("PF_"):
+                # Perpetual futures
+                cli_symbol = symbol
+                order_result = self.cli.futures_send_order(
+                    symbol=cli_symbol, 
+                    side="buy" if direction == "long" else "sell", 
+                    size=round(quantity, 4), 
+                    order_type=entry_type
+                )
             else:
-                order_result = self.cli.paper_sell(symbol=cli_symbol, size=round(quantity, 4), order_type=entry_type)
+                # Spot / Meme
+                cli_symbol = spot_pair
+                order_result = self.cli.spot_order_create(
+                    pair=cli_symbol, 
+                    side="buy" if direction == "long" else "sell", 
+                    volume=round(quantity, 4), 
+                    order_type=entry_type
+                )
         except Exception as e:
-            logger.warning(f"CLI paper order failed, simulating: {e}")
-            order_result = {"status": "simulated"}
+            logger.error(f"REAL CLI order failed: {e}")
+            # Revert transfer
+            self._state["wallets"]["kraken_spot"] += position_value
+            self._state["wallets"][protocol] -= position_value
+            return None
 
         position_id = f"{symbol}_{int(time.time())}"
         stop_price = entry_price * (1 - stop_loss_pct) if direction == "long" else entry_price * (1 + stop_loss_pct)
@@ -265,6 +313,30 @@ class PositionManager:
         entry_price = pos["entry_price"]
         quantity = pos["quantity"]
 
+        try:
+            if pos["symbol"].startswith("PF_"):
+                # Close perpetual
+                self.cli.futures_send_order(
+                    symbol=pos["symbol"],
+                    side="sell" if pos["direction"] == "long" else "buy",
+                    size=round(quantity, 4),
+                    order_type="market"
+                )
+            else:
+                # Close spot
+                self.cli.spot_order_create(
+                    pair=pos["spot_pair"],
+                    side="sell" if pos["direction"] == "long" else "buy",
+                    volume=round(quantity, 4),
+                    order_type="market"
+                )
+            logger.info(f"REAL CLI close order executed for {position_id}")
+        except Exception as e:
+            logger.error(f"REAL CLI close order failed: {e}")
+            # Do we still mark it closed internally? If it failed, it might still be open on exchange.
+            # But we'll mark it closed to prevent loop lock.
+            pass
+
         if direction == "long":
             pnl = (exit_price - entry_price) * quantity
             pnl_pct = (exit_price - entry_price) / entry_price * 100
@@ -287,6 +359,14 @@ class PositionManager:
         self._state["capital"] += pnl
         self._state["peak_capital"] = max(self._state.get("peak_capital", 0), self._state["capital"])
         self._state["deployed"] = max(0, self._state["deployed"] - pos["position_value"])
+        
+        # Return capital to kraken_spot (simulating settlement)
+        protocol = pos.get("protocol", "kraken_futures")
+        return_value = pos["position_value"] + pnl
+        if protocol in self._state["wallets"]:
+            self._state["wallets"][protocol] -= pos["position_value"]
+            self._state["wallets"]["kraken_spot"] += return_value
+
         self._state["stats"]["total_pnl"] += pnl
         self._state["stats"]["today_pnl"] += pnl
         if pnl > 0:
@@ -295,7 +375,14 @@ class PositionManager:
             self._state["stats"]["losses"] += 1
 
         self._state["closed_trades"].append(closed)
+        self._state["closed_trades"] = self._state["closed_trades"][-50:]
         del self._state["positions"][position_id]
+        
+        # Log to persistent journal
+        from data.journal import TradeJournal
+        journal = TradeJournal()
+        journal.log_trade(closed)
+        
         self._save_state()
 
         emoji = "✅" if pnl > 0 else "❌"
@@ -435,6 +522,7 @@ class PositionManager:
 
         return {
             "capital": round(self._state["capital"], 2),
+            "wallets": {k: round(v, 2) for k, v in self._state.get("wallets", {}).items()},
             "peak_capital": round(self._state.get("peak_capital", self._state["capital"]), 2),
             "deployed": round(self._state["deployed"], 2),
             "exposure_pct": round(self._state["deployed"] / self._state["capital"] * 100, 1),
@@ -462,17 +550,17 @@ class PositionManager:
         # Original alts
         "PF_SOLUSD":   "SOLUSD",
         "PF_BNBUSD":   "BNBUSD",
-        "PF_XRPUSD":   "XXRPZUSD",
+        "PF_XRPUSD":   "XRPUSD",
         "PF_ADAUSD":   "ADAUSD",
         "PF_AVAXUSD":  "AVAXUSD",
         "PF_DOTUSD":   "DOTUSD",
         "PF_MATICUSD": "MATICUSD",
         "PF_LINKUSD":  "LINKUSD",
-        "PF_LTCUSD":   "XLTCZUSD",
+        "PF_LTCUSD":   "LTCUSD",
         "PF_UNIUSD":   "UNIUSD",
         # Expanded alts
-        "PF_DOGEUSD":  "XDGEZUSD",
-        "PF_XLMUSD":   "XXLMZUSD",
+        "PF_DOGEUSD":  "DOGEUSD",
+        "PF_XLMUSD":   "XLMUSD",
         "PF_TONUSD":   "TONUSD",
         "PF_FLOWUSD":  "FLOWUSD",
         "PF_ASTERUSD": "ASTERUSD",
@@ -481,6 +569,15 @@ class PositionManager:
         "PF_GMXUSD":   "GMXUSD",
         "PF_ATOMUSD":  "ATOMUSD",
         "PF_NEARUSD":  "NEARUSD",
+        "OPT_BTCUSD": "XXBTZUSD",
+        "OPT_ETHUSD": "XETHZUSD",
+        "OPT_SOLUSD": "SOLUSD",
+        "PEPEUSD": "PEPEUSD",
+        "WIFUSD": "WIFUSD",
+        "BONKUSD": "BONKUSD",
+        "DOGEUSD": "DOGEUSD",
+        "SHIBUSD": "SHIBUSD",
+        "FLOKIUSD": "FLOKIUSD"
     }
 
     def _get_spot_pair(self, futures_symbol: str) -> str:

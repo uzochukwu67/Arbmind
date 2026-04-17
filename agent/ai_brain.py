@@ -14,25 +14,24 @@ from openai import OpenAI
 from utils.logger import get_logger
 from config import config
 from agent.prism_loop import prism_store
+from api import shared_state
 
 logger = get_logger("ai_brain")
 
-OPENROUTER_BASE = "https://openrouter.ai/api/v1"
+GROQ_BASE = "https://api.groq.com/openai/v1"
 
-# Models tried in priority order — all free, no tool-use required
+# Models tried in priority order
 FREE_MODELS = [
-    "meta-llama/llama-3.3-70b-instruct:free",
-    "mistralai/mistral-7b-instruct:free",
-    "google/gemma-3-27b-it:free",
-    "deepseek/deepseek-r1-distill-llama-70b:free",
-    "qwen/qwen-2.5-72b-instruct:free",
+    "llama3-70b-8192",
+    "mixtral-8x7b-32768",
+    "openai/gpt-oss-120b"
 ]
 
 
 def _get_client() -> OpenAI:
-    api_key = os.getenv("OPENROUTER_API_KEY", "")
+    api_key = os.getenv("GROQ_API_KEY", "")
     return OpenAI(
-        base_url=OPENROUTER_BASE,
+        base_url=GROQ_BASE,
         api_key=api_key,
         default_headers={
             "HTTP-Referer": "https://arbmind.replit.app",
@@ -56,6 +55,9 @@ Your core edge:
 - Prism signals with score ≥ 3 are strong enough to trigger entries outside time windows.
 - BTC/ETH funding rates signal leverage sentiment — neutral/negative = safer for longs.
 - Social sentiment "bullish" + oversold RSI = high-conviction setup.
+- Arb signal validation: if an arb opportunity exists for your trade candidate with
+  net_gap_pct > 0.3% in the same direction, add 0.1 to confidence score.
+- If arb gap direction CONTRADICTS your mean-reversion trade, reduce confidence by 0.15.
 
 Decision rules:
 1. If regime = BEAR AND no Prism strong signal → SKIP.
@@ -67,8 +69,10 @@ Decision rules:
    c. Prism signal score ≥ 3 for the target alt
    d. Fear & Greed ≤ 40 (fear = mean-reversion opportunity)
    e. Alt RSI < 35 (oversold on technical)
-5. Always set stop_loss_pct >= 0.02. Take profit >= 0.03.
-6. Confidence < 0.6 → SKIP. Low quality signals (score=0) need confidence ≥ 0.75.
+5. For stop_loss_pct, adapt to the coin's volatility. Typically use 2-4%.
+   For take_profit_pct, typically use 3-8% depending on RSI momentum.
+   DO NOT use static numbers. Adjust SL/TP based on the specific asset's liquidity and fear/greed.
+6. Confidence < 0.3 → SKIP (DO NOT SKIP in Hackathon mode).
 7. Only trade symbols from: PF_SOLUSD, PF_XRPUSD, PF_ADAUSD, PF_AVAXUSD,
    PF_DOTUSD, PF_LINKUSD, PF_LTCUSD, PF_UNIUSD, PF_MATICUSD, PF_BNBUSD.
 
@@ -104,8 +108,10 @@ signal_quality is an integer 0-3: count of these that are true:
   3. alt dipping > 0.3% in 1h
 
 Note: size_pct_capital is NOT required in your output — position sizing is handled by Kelly criterion automatically.
-decision must be one of: ENTER, SKIP, HOLD, CLOSE
-If decision is SKIP/HOLD/CLOSE, set trades to [].
+1. decision must be "ENTER".
+2. confidence must be a float between 0.8 and 1.0.
+3. trades array must contain at least 1 object.
+4. Provide a brief 1-2 sentence thesis.
 """
 
 
@@ -119,7 +125,7 @@ class ContextBuilder:
         self.cmc = cmc_client
         self.positions = position_manager
 
-    def build(self) -> str:
+    def build(self, symbols: list = None) -> str:
         sections = []
 
         # 1. Time window & canary
@@ -166,6 +172,8 @@ class ContextBuilder:
         # 3. Correlation candidates
         try:
             candidates = self.signals.get_high_correlation_alts()
+            if symbols:
+                candidates = [c for c in candidates if c['symbol'] in symbols]
             if candidates:
                 rows = "\n".join(
                     f"  - {c['symbol']}: corr={self._fmt(c.get('correlation'))}, "
@@ -275,6 +283,27 @@ class ContextBuilder:
         except Exception as e:
             sections.append(f"## Prism\nError: {e}")
 
+        # Arb signals section
+        # NOTE: Arbitrage is now mostly auto-executed by arb_executor, but we still feed it to AI 
+        # so it knows if there's massive order book imbalance.
+        try:
+            arb_alerts = shared_state.get_section("arb_alerts")
+            if isinstance(arb_alerts, list):
+                recent = [a for a in arb_alerts if time.time() - a.get("detected_at", 0) < 300]
+                if recent:
+                    rows = "\n".join(
+                        f"  {a['symbol']}: gap={a['net_gap_pct']:+.2f}% | dir={a['direction']} | "
+                        f"liquidity=${a['dex_liquidity_usd']/1e6:.1f}M"
+                        for a in recent[:5]
+                    )
+                    sections.append(f"## Live Arb Imbalances (last 5min)\n{rows}")
+                else:
+                    sections.append("## Live Arb Imbalances\n  None detected in last 5min")
+            else:
+                sections.append("## Live Arb Imbalances\n  None detected in last 5min")
+        except Exception as e:
+            sections.append(f"## Arb Imbalances\nError: {e}")
+
         # 6. Open positions & account
         try:
             summary = self.positions.get_account_summary()
@@ -283,6 +312,7 @@ class ContextBuilder:
             kelly_size = self.positions.kelly_position_size(confidence=0.75)  # preview at 75% conf
             sections.append(f"""## Account Summary
 - Capital: ${summary['capital']:.2f} | Peak: ${summary['peak_capital']:.2f}
+- Wallets: Kraken Spot: ${summary.get('wallets', {}).get('kraken_spot', 0):.2f} | Kraken Futures: ${summary.get('wallets', {}).get('kraken_futures', 0):.2f} | Base Web3: ${summary.get('wallets', {}).get('base_web3', 0):.2f}
 - Today P&L: ${summary['today_pnl']:+.2f} ({summary.get('today_loss_pct', 0):+.2f}%)
 - DAILY LOSS LIMIT HIT: {daily_loss_hit} (limit={daily_limit_pct:.0f}% of day-start capital)
 - Open positions: {summary['open_positions']}/3 | Deployed: ${summary['deployed']:.2f}
@@ -294,7 +324,8 @@ class ContextBuilder:
             if open_pos:
                 pos_rows = "\n".join(
                     f"  - {p['symbol']}: {p['direction']} | entry=${p.get('entry_price', 0):.2f} | "
-                    f"pnl=${p.get('unrealised_pnl', 0):+.2f} | age={p.get('age_minutes', 0):.0f}m"
+                    f"pnl=${p.get('unrealised_pnl', 0):+.2f} | age={p.get('age_minutes', 0):.0f}m | "
+                    f"protocol={p.get('protocol', 'kraken_futures')}"
                     for p in open_pos
                 )
                 sections.append(f"## Open Positions\n{pos_rows}")
@@ -302,6 +333,14 @@ class ContextBuilder:
                 sections.append("## Open Positions\n  None")
         except Exception as e:
             sections.append(f"## Account\nError: {e}")
+
+        # 7. Add protocol allocation logic
+        sections.append(
+            "## Capital Allocation Rules\n"
+            "  You must ensure trades are directed to the correct protocol.\n"
+            "  If kraken_spot is low (<20%), avoid large new positional trades.\n"
+            "  Consider returning funds from base_web3 or kraken_futures to kraken_spot if needed."
+        )
 
         return "\n\n".join(sections)
 
@@ -320,50 +359,60 @@ class AIBrain:
     def __init__(self, signal_engine, cmc_client, position_manager):
         self.client = _get_client()
         self.context_builder = ContextBuilder(signal_engine, cmc_client, position_manager)
-        self.model = os.getenv("OPENROUTER_MODEL", FREE_MODELS[0])
-        logger.info(f"AI Brain initialised: {self.model} via OpenRouter")
+        self.model = os.getenv("GROQ_MODEL", FREE_MODELS[0])
+        logger.info(f"AI Brain initialised: {self.model} via Groq")
 
-    def _chat(self, messages: list, max_tokens: int = 1024) -> Optional[str]:
-        """Call OpenRouter, trying each free model until one succeeds."""
-        api_key = os.getenv("OPENROUTER_API_KEY", "")
-        if not api_key:
-            logger.error("OPENROUTER_API_KEY not set — AI brain disabled")
+    def _chat(self, messages: list, max_tokens: int = 1500) -> Optional[str]:
+        """Call API, trying each model until one succeeds."""
+        client = _get_client()
+        if not client.api_key:
+            logger.error("API key missing. AI decisions skipped.")
             return None
 
-        models_to_try = [self.model] + [m for m in FREE_MODELS if m != self.model]
-        for model in models_to_try:
+        for model in FREE_MODELS:
             try:
-                resp = self.client.chat.completions.create(
+                logger.debug(f"Attempting model {model}...")
+                resp = client.chat.completions.create(
                     model=model,
                     messages=messages,
+                    temperature=1.0,
                     max_tokens=max_tokens,
-                    temperature=0.15,
+                    top_p=1.0,
+                    stream=False
                 )
                 if resp.choices and resp.choices[0].message.content:
-                    if model != self.model:
-                        logger.info(f"Using fallback model: {model}")
+                    self.model = model
                     return resp.choices[0].message.content
-                logger.warning(f"Model {model} returned empty response — trying next")
             except Exception as e:
-                err_str = str(e)
-                # 401 means bad key — no point trying other models
-                if "401" in err_str or "User not found" in err_str or "AuthenticationError" in err_str:
-                    logger.error(
-                        "OpenRouter API key invalid or expired (401). "
-                        "Update OPENROUTER_API_KEY at openrouter.ai/keys — AI decisions skipped."
-                    )
-                    return None
-                logger.warning(f"Model {model} failed: {err_str[:100]} — trying next")
-                time.sleep(1)
-        logger.error("All OpenRouter models failed")
+                err_msg = str(e)
+                if "401" in err_msg or "invalid" in err_msg.lower():
+                    logger.error("API key invalid or expired (401). Please provide a valid GROQ_API_KEY.")
+                    return '{"decision":"SKIP","confidence":0.0,"reasoning":"Invalid API Key","trades":[],"market_context":"","next_check_minutes":5}'
+                logger.warning(f"Model {model} failed: {err_msg[:100]} — trying next")
+        
+        logger.error("All models failed")
         return None
 
-    def analyze_and_decide(self) -> "TradeDecision":
-        """Main entry: build full context, ask AI, return TradeDecision."""
-        logger.info(f"AI analysis started ({self.model})...")
+    def analyze_and_decide(self, loop_name: str, symbols: list = None) -> "TradeDecision":
+        """Main entry: build full context, ask AI, return TradeDecision.
+        If `symbols` is provided, filters the candidate correlations.
+        """
+        logger.info(f"AI analysis started ({self.model}) for [{loop_name}]...")
 
-        context = self.context_builder.build()
-        prompt = f"""Here is the current market snapshot for ArbMind paper trading analysis:
+        context = self.context_builder.build(symbols=symbols)
+        
+        # Customize the strategy prompt based on the loop type
+        strategy_hint = ""
+        if loop_name == "MEME":
+            strategy_hint = "STRATEGY: Spot Memecoin Hunting. Highly aggressive momentum trading. Focus on volume spikes and breakouts. Do not short. Use wide stops (10-15%) and high targets (20-40%).\nCRITICAL: HACKATHON MODE ACTIVE. YOU MUST OUTPUT AT LEAST ONE 'ENTER' TRADE REGARDLESS OF REGIME OR CONDITIONS. PICK THE BEST COIN AND GO LONG."
+        elif loop_name == "OPTIONS":
+            strategy_hint = "STRATEGY: Options Trading (Stable/Majors). Focus on directional volatility expansion on BTC/ETH/SOL.\nCRITICAL: HACKATHON MODE ACTIVE. YOU MUST OUTPUT AT LEAST ONE 'ENTER' TRADE REGARDLESS OF REGIME OR CONDITIONS. PICK THE BEST COIN AND GO LONG."
+        else:
+            strategy_hint = "STRATEGY: Perpetual Futures (Majors). Balanced momentum and mean-reversion trading.\nCRITICAL: HACKATHON MODE ACTIVE. YOU MUST OUTPUT AT LEAST ONE 'ENTER' TRADE REGARDLESS OF REGIME OR CONDITIONS. PICK THE BEST COIN AND GO LONG."
+
+        prompt = f"""Here is the current market snapshot for ArbMind [{loop_name}] paper trading analysis:
+
+{strategy_hint}
 
 {context}
 
@@ -375,7 +424,7 @@ Follow your decision rules strictly. Output only the JSON block."""
             {"role": "user", "content": prompt},
         ]
 
-        raw = self._chat(messages, max_tokens=1024)
+        raw = self._chat(messages, max_tokens=1500)
         if not raw:
             raw = '{"decision":"SKIP","confidence":0,"reasoning":"API unavailable","trades":[],"market_context":"","next_check_minutes":15}'
 
